@@ -4,6 +4,13 @@ import { useState } from "react";
 import PropTypes from "prop-types";
 import { Button } from "@/shared/components";
 import { getProviderCustomModelRows } from "@/shared/utils/providerCustomModels";
+import { useNotificationStore } from "@/store/notificationStore";
+import {
+  createCompatibleModelImportPlan,
+  formatCompatibleModelImportSummary,
+  resolveCompatibleModelAlias,
+} from "@/shared/utils/compatibleModelImport";
+
 function CompatibleModelRow({ modelId, fullModel, copied, onCopy, onDeleteAlias, onTest, testStatus, isTesting }) {
   const borderColor = testStatus === "ok"
     ? "border-green-500/40"
@@ -71,12 +78,13 @@ function CompatibleModelRow({ modelId, fullModel, copied, onCopy, onDeleteAlias,
   );
 }
 
-export default function CompatibleModelsSection({ providerStorageAlias, providerDisplayAlias, modelAliases, customModels, copied, onCopy, onDeleteAlias, onAddCustomModel, onDeleteCustomModel, connections, isAnthropic }) {
+export default function CompatibleModelsSection({ providerStorageAlias, providerDisplayAlias, modelAliases, customModels, copied, onCopy, onSetAlias, onDeleteAlias, onAddCustomModel, onDeleteCustomModel, connections, isAnthropic }) {
   const [newModel, setNewModel] = useState("");
   const [adding, setAdding] = useState(false);
   const [importing, setImporting] = useState(false);
   const [testingModelId, setTestingModelId] = useState(null);
   const [modelTestResults, setModelTestResults] = useState({});
+  const notify = useNotificationStore();
 
   const handleTestModel = async (modelId) => {
     if (testingModelId) return;
@@ -103,11 +111,24 @@ export default function CompatibleModelsSection({ providerStorageAlias, provider
     type: "llm",
   });
 
+  const resolveAlias = (modelId) => {
+    const resolved = resolveCompatibleModelAlias(modelId, {
+      providerStorageAlias,
+      providerDisplayAlias,
+      usedAliases: new Set(Object.keys(modelAliases)),
+      usedModels: new Set([
+        ...Object.values(modelAliases),
+        ...allModels.map((model) => `${providerStorageAlias}/${model.id}`),
+      ]),
+    });
+    return resolved.status === "ready" ? resolved.alias : null;
+  };
+
   const handleAdd = async () => {
     if (!newModel.trim() || adding) return;
     const modelId = newModel.trim();
     if (allModels.some((model) => model.id === modelId)) {
-      alert("Model already exists for this provider.");
+      notify.warning("This model already exists or no usable alias could be generated.", "Model not added");
       return;
     }
 
@@ -117,6 +138,7 @@ export default function CompatibleModelsSection({ providerStorageAlias, provider
       setNewModel("");
     } catch (error) {
       console.log("Error adding model:", error);
+      notify.error(error.message || "Failed to add model", "Add failed");
     } finally {
       setAdding(false);
     }
@@ -132,27 +154,51 @@ export default function CompatibleModelsSection({ providerStorageAlias, provider
       const res = await fetch(`/api/providers/${activeConnection.id}/models`);
       const data = await res.json();
       if (!res.ok) {
-        alert(data.error || "Failed to import models");
+        notify.error(data.error || "Failed to import models", "Import failed");
         return;
       }
       const models = data.models || [];
       if (models.length === 0) {
-        alert("No models returned from /models.");
+        notify.warning("The provider /models endpoint returned an empty list.", "No models returned");
         return;
       }
+
+      const { plan, skipped, fetched } = createCompatibleModelImportPlan(models, {
+        providerStorageAlias,
+        providerDisplayAlias,
+        modelAliases,
+      });
+
       let importedCount = 0;
-      for (const model of models) {
-        const modelId = model.id || model.name || model.model;
-        if (!modelId) continue;
-        if (allModels.some((entry) => entry.id === modelId)) continue;
-        await onAddCustomModel(modelId);
-        importedCount += 1;
+      let failedCount = 0;
+      for (const item of plan) {
+        try {
+          const ok = await onSetAlias(item.modelId, item.alias, providerStorageAlias);
+          if (ok === false) failedCount += 1;
+          else importedCount += 1;
+        } catch (error) {
+          failedCount += 1;
+          console.log("Error importing model:", item.modelId, error);
+        }
       }
-      if (importedCount === 0) {
-        alert("No new models were added.");
+
+      const summary = formatCompatibleModelImportSummary({
+        fetched,
+        imported: importedCount,
+        failed: failedCount,
+        skipped,
+      });
+
+      if (importedCount > 0) {
+        notify.success(summary, "Models imported");
+      } else if (failedCount > 0) {
+        notify.error(summary, "Import failed");
+      } else {
+        notify.info(summary, "No new models added");
       }
     } catch (error) {
       console.log("Error importing models:", error);
+      notify.error(error.message || "Failed to import models", "Import failed");
     } finally {
       setImporting(false);
     }
@@ -221,6 +267,7 @@ CompatibleModelsSection.propTypes = {
   customModels: PropTypes.arrayOf(PropTypes.object),
   copied: PropTypes.string,
   onCopy: PropTypes.func.isRequired,
+  onSetAlias: PropTypes.func.isRequired,
   onDeleteAlias: PropTypes.func.isRequired,
   onAddCustomModel: PropTypes.func.isRequired,
   onDeleteCustomModel: PropTypes.func.isRequired,
