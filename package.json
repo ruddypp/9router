@@ -1,7 +1,7 @@
 {
-  "name": "9router-app",
-  "version": "0.5.8",
-  "description": "9Router web dashboard",
+  "name": "9rudy",
+  "version": "0.5.12",
+  "description": "9Rudy web dashboard",
   "private": true,
   "scripts": {
     "dev": "next dev --webpack --port 20127",

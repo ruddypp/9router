@@ -86,7 +86,10 @@ export class DefaultExecutor extends BaseExecutor {
 
     if (transformed && typeof transformed === "object") {
       // quirk: some openai-compatible providers reject Anthropic's client_metadata field
-      if (this.config.quirks?.dropClientMetadata) {
+      if (
+        this.config.quirks?.dropClientMetadata ||
+        (this.provider?.startsWith?.("openai-compatible-") && !this.provider.includes("responses"))
+      ) {
         delete transformed.client_metadata;
       }
       stripUnsupportedParams(this.provider, model, transformed);
