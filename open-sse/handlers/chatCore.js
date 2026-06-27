@@ -19,7 +19,7 @@ import { handleNonStreamingResponse } from "./chatCore/nonStreamingHandler.js";
 import { handleStreamingResponse, buildOnStreamComplete } from "./chatCore/streamingHandler.js";
 import { detectClientTool, isNativePassthrough } from "../utils/clientDetector.js";
 import { dedupeTools } from "../utils/toolDeduper.js";
-import { stripUnsupportedAssistantPrefill } from "../utils/requestNormalization.js";
+import { buildOpenAICompatibleErrorRetryBody, stripUnsupportedAssistantPrefill } from "../utils/requestNormalization.js";
 import { injectCaveman } from "../rtk/caveman.js";
 import { injectPonytail } from "../rtk/ponytail.js";
 import { compressMessages, formatRtkLog } from "../rtk/index.js";
@@ -247,12 +247,27 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
   // Execute request
   let providerResponse, providerUrl, providerHeaders, finalBody;
   try {
-    const result = await executor.execute({ model, body: translatedBody, stream, credentials, signal: streamController.signal, log, proxyOptions });
-    providerResponse = result.response;
-    providerUrl = result.url;
-    providerHeaders = result.headers;
-    finalBody = result.transformedBody;
-    reqLogger.logTargetRequest(providerUrl, providerHeaders, finalBody);
+    let requestBody = translatedBody;
+    const maxNormalizationAttempts = 3;
+
+    for (let attempt = 0; attempt < maxNormalizationAttempts; attempt++) {
+      const result = await executor.execute({ model, body: requestBody, stream, credentials, signal: streamController.signal, log, proxyOptions });
+      providerResponse = result.response;
+      providerUrl = result.url;
+      providerHeaders = result.headers;
+      finalBody = result.transformedBody;
+      translatedBody = requestBody;
+      reqLogger.logTargetRequest(providerUrl, providerHeaders, finalBody);
+
+      if (providerResponse.ok) break;
+
+      const errorText = await providerResponse.clone().text().catch(() => "");
+      const retry = buildOpenAICompatibleErrorRetryBody({ provider, body: requestBody, errorText });
+      if (!retry || attempt + 1 >= maxNormalizationAttempts) break;
+
+      requestBody = retry.body;
+      log?.warn?.("NORMALIZE", `${provider.toUpperCase()} | ${model} | retrying after ${retry.reason}`);
+    }
   } catch (error) {
     trackPendingRequest(model, provider, connectionId, false, true);
     appendRequestLog({ model, provider, connectionId, status: `FAILED ${error.name === "AbortError" ? 499 : HTTP_STATUS.BAD_GATEWAY}` }).catch(() => { });

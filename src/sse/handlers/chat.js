@@ -21,6 +21,37 @@ import * as log from "../utils/logger.js";
 import { updateProviderCredentials, checkAndRefreshToken } from "../services/tokenRefresh.js";
 import { getProjectIdForConnection } from "open-sse/services/projectId.js";
 
+const GLM_VISION_FALLBACKS = new Map([
+  ["openai-compatible-chat-9a318392-0de9-47c2-a6be-fb8fe2396fc1/zai-org-glm-5-2", "z-ai-glm-5v-turbo"],
+]);
+
+function hasImageContentPart(part) {
+  if (!part || typeof part !== "object") return false;
+  return part.type === "image_url" || part.type === "image" || part.type === "input_image";
+}
+
+function hasImageContent(body) {
+  const candidates = [];
+  if (Array.isArray(body?.messages)) candidates.push(...body.messages);
+  if (Array.isArray(body?.input)) candidates.push(...body.input);
+
+  for (const item of candidates) {
+    if (hasImageContentPart(item)) return true;
+    const content = item?.content;
+    if (hasImageContentPart(content)) return true;
+    if (Array.isArray(content) && content.some(hasImageContentPart)) return true;
+  }
+
+  return false;
+}
+
+export function resolveVisionFallbackModelInfo(body, modelInfo) {
+  if (!hasImageContent(body)) return modelInfo;
+  const fallbackModel = GLM_VISION_FALLBACKS.get(`${modelInfo.provider}/${modelInfo.model}`);
+  if (!fallbackModel) return modelInfo;
+  return { ...modelInfo, model: fallbackModel, requestedModel: modelInfo.model };
+}
+
 /**
  * Handle chat completion request
  * Supports: OpenAI, Claude, Gemini, OpenAI Responses API formats
@@ -187,13 +218,17 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
     return errorResponse(HTTP_STATUS.BAD_REQUEST, "Invalid model format");
   }
 
-  const { provider, model } = modelInfo;
+  const routedModelInfo = resolveVisionFallbackModelInfo(body, modelInfo);
+  const { provider, model } = routedModelInfo;
 
   // Log model routing (alias → actual model)
   if (modelStr !== `${provider}/${model}`) {
     log.info("ROUTING", `${modelStr} → ${provider}/${model}`);
   } else {
     log.info("ROUTING", `Provider: ${provider}, Model: ${model}`);
+  }
+  if (routedModelInfo.requestedModel) {
+    log.info("VISION", `${provider}/${routedModelInfo.requestedModel} image request → ${provider}/${model}`);
   }
 
   // Extract userAgent from request
